@@ -1,0 +1,245 @@
+# CI for the PLE agent harness: runs the official kit (google-research/ple,
+# pinned commit) on GitHub-hosted runners, where Docker is available.
+# This VM cannot run Docker; GitHub Actions is the Docker-capable path.
+#
+# Two jobs:
+#   kit-check — always runs, needs no secrets. `kit validate` plus
+#     `kit check` with a PLACEHOLDER MODEL_PROXY_URL/KEY (not a credential:
+#     just a dummy value so the settings stage passes and the `files` and
+#     `build` stages run for real in Docker). The `model` (connectivity)
+#     stage then fails because no model answers — expected; the job summary
+#     says so plainly.
+#   dev-eval — runs only when the GEMINI_API_KEY and HF_TOKEN repo secrets
+#     exist. Runs `kit check` for real on a TEMPORARY local-run copy of the
+#     entry (model_api swapped to gemini/gemini-2.5-flash, never committed,
+#     never pushed), then eval/run.py on 2 `checks` dev tasks
+#     (wind-diaphragm-shear, roof-deck-design — no judge needed).
+#     Results are uploaded as workflow artifacts; nothing is committed
+#     automatically and nothing is submitted to Kaggle.
+#
+# Secrets (set by the repo owner in Settings → Secrets and variables →
+# Actions; see GUIDE-KUNCI.md in the workspace):
+#   GEMINI_API_KEY — free Google AI Studio key (local model runs only)
+#   HF_TOKEN       — Hugging Face read token (gated dev-set dataset)
+name: kit-check
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kit-check:
+    name: kit check (no secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KIT_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+      KIT_DIR: ${{ runner.temp }}/ple-kit
+      CHECK_WORK: ${{ runner.temp }}/ple-check
+      HAS_SECRETS: ${{ secrets.GEMINI_API_KEY != '' && secrets.HF_TOKEN != '' }}
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Clone official kit (pinned commit)
+        run: |
+          git clone --quiet https://github.com/google-research/ple.git "$KIT_DIR"
+          git -C "$KIT_DIR" checkout --quiet "$KIT_COMMIT"
+          test "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$KIT_COMMIT"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Harbor 0.20.0
+        run: |
+          uv tool install harbor==0.20.0 --with websockets
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          harbor --version
+
+      - name: kit validate (submission.yaml)
+        working-directory: ${{ env.KIT_DIR }}
+        run: uv run python -m kit validate "$GITHUB_WORKSPACE"
+
+      # Dummy proxy values: NOT credentials. They only let the settings
+      # stage pass so `files` and `build` run for real. The `model`
+      # connectivity stage then fails (nothing answers) — expected here.
+      - name: kit check (placeholder proxy)
+        id: check
+        continue-on-error: true
+        working-directory: ${{ env.KIT_DIR }}
+        env:
+          MODEL_PROXY_URL: http://127.0.0.1:4000
+          MODEL_PROXY_KEY: ci-placeholder-no-real-key
+        run: |
+          uv run python -m kit check "$GITHUB_WORKSPACE" \
+            --cancel-test --work "$CHECK_WORK"
+
+      - name: Write summary
+        if: always()
+        run: |
+          python3 - "$CHECK_WORK/check.json" <<'PY'
+          import json, os, sys
+          path = sys.argv[1]
+          out = []
+          out.append("## kit check — stage results")
+          out.append("")
+          try:
+              data = json.load(open(path))
+          except Exception as exc:
+              out.append(f"check.json not found or unreadable: {exc}")
+              data = None
+          if data:
+              for s in data.get("stages", []):
+                  first = (s.get("detail") or "").splitlines()
+                  first = first[0] if first else ""
+                  out.append(f"- [{s.get('status','?').upper()}] **{s.get('name')}**: {first}")
+              unready = data.get("unready") or ""
+              out.append("")
+              out.append("Ready to submit: " + ("no — " + unready if unready else "yes"))
+          out.append("")
+          out.append("Note: this job runs with a placeholder MODEL_PROXY_URL/KEY, so the")
+          out.append("`model` (connectivity), `listen`, `smoke`, `mcp`, `cancel` and")
+          out.append("`artifacts` stages cannot pass here — they need a real model key.")
+          out.append("What did run for real: `submission.yaml`, `files`, `build`.")
+          out.append("")
+          if os.environ.get("HAS_SECRETS") == "true":
+              out.append("Secrets GEMINI_API_KEY + HF_TOKEN are set: the `dev-eval` job runs next.")
+          else:
+              out.append("Dev-set eval SKIPPED: repo secrets GEMINI_API_KEY and/or HF_TOKEN are")
+              out.append("not set. See GUIDE-KUNCI.md (workspace) for how the owner adds them;")
+              out.append("then re-run this workflow.")
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
+          PY
+
+      - name: Upload check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-kit-check
+          path: ${{ env.CHECK_WORK }}
+          if-no-files-found: warn
+          retention-days: 14
+
+  dev-eval:
+    name: dev-set eval (2 checks tasks)
+    runs-on: ubuntu-latest
+    needs: kit-check
+    if: ${{ secrets.GEMINI_API_KEY != '' && secrets.HF_TOKEN != '' }}
+    timeout-minutes: 300
+    env:
+      KIT_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+      KIT_DIR: ${{ runner.temp }}/ple-kit
+      ENTRY_GEMINI: ${{ runner.temp }}/entry-gemini
+      CI_ENV: ${{ runner.temp }}/ci.env
+      RUNS_DIR: ${{ runner.temp }}/ple-runs/dev-2tasks
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Clone official kit (pinned commit)
+        run: |
+          git clone --quiet https://github.com/google-research/ple.git "$KIT_DIR"
+          git -C "$KIT_DIR" checkout --quiet "$KIT_COMMIT"
+          test "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$KIT_COMMIT"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Harbor 0.20.0
+        run: |
+          uv tool install harbor==0.20.0 --with websockets
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          harbor --version
+
+      # Secrets live only in $RUNNER_TEMP/ci.env (chmod 600) for this run.
+      # They are never committed, never echoed, and GitHub masks them in logs.
+      - name: Write local env file (secrets, temp only)
+        run: |
+          {
+            echo "GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}"
+            echo "HF_TOKEN=${{ secrets.HF_TOKEN }}"
+          } > "$CI_ENV"
+          chmod 600 "$CI_ENV"
+
+      # Local runs only: the submitted entry keeps
+      # model_api: google-cloud/claude-opus-5-5. This temp copy (never
+      # pushed, never committed) swaps it to gemini/gemini-2.5-flash so
+      # `kit check` and eval/run.py can use the free AI Studio key.
+      - name: Prepare local-run entry copy (gemini, temp only)
+        run: |
+          cp -r "$GITHUB_WORKSPACE" "$ENTRY_GEMINI"
+          sed -i 's|^model_api: google-cloud/claude-opus-5-5$|model_api: gemini/gemini-2.5-flash|' "$ENTRY_GEMINI/submission.yaml"
+          grep '^model_api:' "$ENTRY_GEMINI/submission.yaml"
+          test "$(git -C "$ENTRY_GEMINI" status --porcelain | wc -l)" -eq 0
+
+      - name: kit check (real model — Gemini via AI Studio)
+        id: check
+        continue-on-error: true
+        working-directory: ${{ env.KIT_DIR }}
+        run: |
+          uv run python -m kit check "$ENTRY_GEMINI" \
+            --env-file "$CI_ENV" \
+            --cancel-test --work "${{ runner.temp }}/ple-check-gemini"
+
+      - name: Dev-set eval (wind-diaphragm-shear, roof-deck-design)
+        id: eval
+        continue-on-error: true
+        working-directory: ${{ env.KIT_DIR }}
+        run: |
+          uv run python eval/run.py "$ENTRY_GEMINI" \
+            --env-file "$CI_ENV" \
+            --tasks wind-diaphragm-shear,roof-deck-design \
+            --trials 1 \
+            --out "$RUNS_DIR" 2>&1 | tee "$RUNNER_TEMP/eval.log"
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo "## dev-set eval — results"
+            echo ""
+            if [ -f "$RUNS_DIR/results.json" ]; then
+              python3 - "$RUNS_DIR/results.json" <<'PY'
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception as exc:
+              print(f"results.json unreadable: {exc}")
+              raise SystemExit(0)
+          print("Overall:", json.dumps(d.get("overall", d.get("mean", "?"))))
+          for t in d.get("tasks", []) if isinstance(d.get("tasks"), list) else []:
+              print(f"- {t.get('id')}: score={t.get('score', t.get('normalized_score', '?'))} status={t.get('status', '?')}")
+          PY
+            else
+              echo "results.json not found — the eval did not finish. See eval.log in the uploaded artifact."
+            fi
+            echo ""
+            echo "Eval log (last 40 lines):"
+            echo '```'
+            tail -n 40 "$RUNNER_TEMP/eval.log" 2>/dev/null || echo "(no eval log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload eval outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-dev-2tasks
+          path: |
+            ${{ runner.temp }}/ple-runs/dev-2tasks
+            ${{ runner.temp }}/ple-check-gemini
+            ${{ runner.temp }}/eval.log
+          if-no-files-found: warn
+          retention-days: 30
