@@ -215,9 +215,11 @@ jobs:
         if: steps.secrets.outputs.has_secrets == 'true'
         run: |
           cp -r "$GITHUB_WORKSPACE" "$ENTRY_GEMINI"
+          # The copy must start clean; the sed below is the only intended change.
+          test "$(git -C "$ENTRY_GEMINI" status --porcelain | wc -l)" -eq 0
           sed -i 's|^model_api: google-cloud/claude-opus-5-5$|model_api: gemini/gemini-2.5-flash|' "$ENTRY_GEMINI/submission.yaml"
           grep '^model_api:' "$ENTRY_GEMINI/submission.yaml"
-          test "$(git -C "$ENTRY_GEMINI" status --porcelain | wc -l)" -eq 0
+          test "$(git -C "$ENTRY_GEMINI" status --porcelain | wc -l)" -eq 1
 
       - name: kit check (real model — Gemini via AI Studio)
         id: check
