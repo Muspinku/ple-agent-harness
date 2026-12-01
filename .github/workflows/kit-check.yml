@@ -143,7 +143,6 @@ jobs:
     name: dev-set eval (2 checks tasks)
     runs-on: ubuntu-latest
     needs: kit-check
-    if: ${{ secrets.GEMINI_API_KEY != '' && secrets.HF_TOKEN != '' }}
     timeout-minutes: 300
     env:
       KIT_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
@@ -158,6 +157,20 @@ jobs:
             echo "CHECK_GEMINI=$RUNNER_TEMP/ple-check-gemini"
             echo "EVAL_LOG=$RUNNER_TEMP/eval.log"
           } >> "$GITHUB_ENV"
+
+      # `secrets` cannot be used in a job-level `if`; gate the steps instead.
+      - name: Check secrets present
+        id: secrets
+        env:
+          HAS_GEMINI: ${{ secrets.GEMINI_API_KEY != '' }}
+          HAS_HF: ${{ secrets.HF_TOKEN != '' }}
+        run: |
+          if [ "$HAS_GEMINI" = "true" ] && [ "$HAS_HF" = "true" ]; then
+            echo "has_secrets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_secrets=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Secrets GEMINI_API_KEY and/or HF_TOKEN are not set — dev-eval steps will be skipped."
+          fi
 
       - name: Checkout harness
         uses: actions/checkout@v4
@@ -182,6 +195,7 @@ jobs:
       # Secrets live only in $RUNNER_TEMP/ci.env (chmod 600) for this run.
       # They are never committed, never echoed, and GitHub masks them in logs.
       - name: Write local env file (secrets, temp only)
+        if: steps.secrets.outputs.has_secrets == 'true'
         run: |
           {
             echo "GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}"
@@ -194,6 +208,7 @@ jobs:
       # pushed, never committed) swaps it to gemini/gemini-2.5-flash so
       # `kit check` and eval/run.py can use the free AI Studio key.
       - name: Prepare local-run entry copy (gemini, temp only)
+        if: steps.secrets.outputs.has_secrets == 'true'
         run: |
           cp -r "$GITHUB_WORKSPACE" "$ENTRY_GEMINI"
           sed -i 's|^model_api: google-cloud/claude-opus-5-5$|model_api: gemini/gemini-2.5-flash|' "$ENTRY_GEMINI/submission.yaml"
@@ -202,6 +217,7 @@ jobs:
 
       - name: kit check (real model — Gemini via AI Studio)
         id: check
+        if: steps.secrets.outputs.has_secrets == 'true'
         continue-on-error: true
         working-directory: ${{ env.KIT_DIR }}
         run: |
@@ -211,6 +227,7 @@ jobs:
 
       - name: Dev-set eval (wind-diaphragm-shear, roof-deck-design)
         id: eval
+        if: steps.secrets.outputs.has_secrets == 'true'
         continue-on-error: true
         working-directory: ${{ env.KIT_DIR }}
         run: |
@@ -226,7 +243,10 @@ jobs:
           {
             echo "## dev-set eval — results"
             echo ""
-            if [ -f "$RUNS_DIR/results.json" ]; then
+            if [ "${{ steps.secrets.outputs.has_secrets }}" != "true" ]; then
+              echo "SKIPPED: repo secrets GEMINI_API_KEY and/or HF_TOKEN are not set."
+              echo "Add them (see GUIDE-KUNCI.md in the workspace) and re-run this workflow."
+            elif [ -f "$RUNS_DIR/results.json" ]; then
               python3 - "$RUNS_DIR/results.json" <<'PY'
           import json, sys
           try:
@@ -243,15 +263,17 @@ jobs:
             else
               echo "results.json not found — the eval did not finish. See eval.log in the uploaded artifact."
             fi
-            echo ""
-            echo "Eval log (last 40 lines):"
-            echo '```'
-            tail -n 40 "$RUNNER_TEMP/eval.log" 2>/dev/null || echo "(no eval log)"
-            echo '```'
+            if [ "${{ steps.secrets.outputs.has_secrets }}" = "true" ]; then
+              echo ""
+              echo "Eval log (last 40 lines):"
+              echo '```'
+              tail -n 40 "$RUNNER_TEMP/eval.log" 2>/dev/null || echo "(no eval log)"
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload eval outputs
-        if: always()
+        if: always() && steps.secrets.outputs.has_secrets == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ple-dev-2tasks
