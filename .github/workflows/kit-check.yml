@@ -21,6 +21,10 @@
 # Actions; see GUIDE-KUNCI.md in the workspace):
 #   GEMINI_API_KEY — free Google AI Studio key (local model runs only)
 #   HF_TOKEN       — Hugging Face read token (gated dev-set dataset)
+#
+# NOTE: job-level `env` cannot use the `runner` context, so all temp paths
+# are set from $RUNNER_TEMP in a first step (see "Set paths") and then used
+# via ${{ env.* }} / $VAR.
 name: kit-check
 
 on:
@@ -42,10 +46,15 @@ jobs:
     timeout-minutes: 60
     env:
       KIT_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
-      KIT_DIR: ${{ runner.temp }}/ple-kit
-      CHECK_WORK: ${{ runner.temp }}/ple-check
       HAS_SECRETS: ${{ secrets.GEMINI_API_KEY != '' && secrets.HF_TOKEN != '' }}
     steps:
+      - name: Set paths
+        run: |
+          {
+            echo "KIT_DIR=$RUNNER_TEMP/ple-kit"
+            echo "CHECK_WORK=$RUNNER_TEMP/ple-check"
+          } >> "$GITHUB_ENV"
+
       - name: Checkout harness
         uses: actions/checkout@v4
         with:
@@ -138,11 +147,18 @@ jobs:
     timeout-minutes: 300
     env:
       KIT_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
-      KIT_DIR: ${{ runner.temp }}/ple-kit
-      ENTRY_GEMINI: ${{ runner.temp }}/entry-gemini
-      CI_ENV: ${{ runner.temp }}/ci.env
-      RUNS_DIR: ${{ runner.temp }}/ple-runs/dev-2tasks
     steps:
+      - name: Set paths
+        run: |
+          {
+            echo "KIT_DIR=$RUNNER_TEMP/ple-kit"
+            echo "ENTRY_GEMINI=$RUNNER_TEMP/entry-gemini"
+            echo "CI_ENV=$RUNNER_TEMP/ci.env"
+            echo "RUNS_DIR=$RUNNER_TEMP/ple-runs/dev-2tasks"
+            echo "CHECK_GEMINI=$RUNNER_TEMP/ple-check-gemini"
+            echo "EVAL_LOG=$RUNNER_TEMP/eval.log"
+          } >> "$GITHUB_ENV"
+
       - name: Checkout harness
         uses: actions/checkout@v4
         with:
@@ -191,7 +207,7 @@ jobs:
         run: |
           uv run python -m kit check "$ENTRY_GEMINI" \
             --env-file "$CI_ENV" \
-            --cancel-test --work "${{ runner.temp }}/ple-check-gemini"
+            --cancel-test --work "$CHECK_GEMINI"
 
       - name: Dev-set eval (wind-diaphragm-shear, roof-deck-design)
         id: eval
@@ -219,8 +235,10 @@ jobs:
               print(f"results.json unreadable: {exc}")
               raise SystemExit(0)
           print("Overall:", json.dumps(d.get("overall", d.get("mean", "?"))))
-          for t in d.get("tasks", []) if isinstance(d.get("tasks"), list) else []:
-              print(f"- {t.get('id')}: score={t.get('score', t.get('normalized_score', '?'))} status={t.get('status', '?')}")
+          tasks = d.get("tasks", [])
+          if isinstance(tasks, list):
+              for t in tasks:
+                  print(f"- {t.get('id')}: score={t.get('score', t.get('normalized_score', '?'))} status={t.get('status', '?')}")
           PY
             else
               echo "results.json not found — the eval did not finish. See eval.log in the uploaded artifact."
@@ -238,8 +256,8 @@ jobs:
         with:
           name: ple-dev-2tasks
           path: |
-            ${{ runner.temp }}/ple-runs/dev-2tasks
-            ${{ runner.temp }}/ple-check-gemini
-            ${{ runner.temp }}/eval.log
+            ${{ env.RUNS_DIR }}
+            ${{ env.CHECK_GEMINI }}
+            ${{ env.EVAL_LOG }}
           if-no-files-found: warn
           retention-days: 30
