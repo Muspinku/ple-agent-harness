@@ -1,0 +1,199 @@
+# Temporary probe (3 Dec 2026): does Gemma 4 support function/tool calling
+# via the free Gemini API? Decides whether the Kaggle PLE harness can run a
+# local dev-eval on a Gemma model (free-tier RPD 0/14.4K, TPM 16K).
+#
+# One tiny generateContent call per model with a single function declaration
+# (get_weather) + toolConfig mode ANY to force a function call, plus one
+# no-tools control call per model. Records: functionCall present (YA/TIDAK),
+# token usage, HTTP errors. No harness, no eval/run.py, no kit check,
+# no submission.yaml change.
+#
+# Triggered manually only (workflow_dispatch). Kept for the record — do not
+# delete without the parent agent's say-so. The GEMINI_API_KEY secret is
+# used only as an env var for the API call and is never printed or logged.
+name: probe-gemma-tools
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe Gemma tool calling
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+
+      - name: Probe Gemma 4 tool calling
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+
+          API_KEY = os.environ.get("GEMINI_API_KEY", "")
+          if not API_KEY:
+              raise SystemExit("GEMINI_API_KEY secret is empty or missing")
+
+          BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+          TOOL_DEF = {
+              "functionDeclarations": [
+                  {
+                      "name": "get_weather",
+                      "description": "Get the current weather in a city.",
+                      "parameters": {
+                          "type": "OBJECT",
+                          "properties": {
+                              "city": {
+                                  "type": "STRING",
+                                  "description": "City name, e.g. Jakarta",
+                              }
+                          },
+                          "required": ["city"],
+                      },
+                  }
+              ]
+          }
+
+          PROMPT = (
+              "What is the weather in Jakarta right now? "
+              "You MUST use the get_weather tool to answer — "
+              "do not answer in plain text."
+          )
+
+          def call(model, with_tools):
+              body = {
+                  "contents": [
+                      {"role": "user", "parts": [{"text": PROMPT}]}
+                  ],
+                  "generationConfig": {"temperature": 0, "maxOutputTokens": 256},
+              }
+              if with_tools:
+                  body["tools"] = [TOOL_DEF]
+                  body["toolConfig"] = {
+                      "functionCallingConfig": {
+                          "mode": "ANY",
+                          "allowedFunctionNames": ["get_weather"],
+                      }
+                  }
+              data = json.dumps(body).encode()
+              # NOTE: the key is in the URL query only; the URL is never printed.
+              url = f"{BASE}/{model}:generateContent?key={API_KEY}"
+              req = urllib.request.Request(
+                  url, data=data, headers={"Content-Type": "application/json"}
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      return resp.status, json.loads(resp.read().decode())
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode(errors="replace")
+                  try:
+                      return e.code, json.loads(raw)
+                  except json.JSONDecodeError:
+                      return e.code, {"raw_error": raw[:500]}
+              except Exception as e:  # timeout/DNS/connection: never leak the URL (it holds the key)
+                  msg = str(e).replace(API_KEY, "[KEY]")
+                  return 0, {"error": msg[:300]}
+
+          def parse(resp):
+              out = {
+                  "has_function_call": False,
+                  "function_name": None,
+                  "function_args": None,
+                  "text": None,
+                  "finish_reason": None,
+                  "usage": None,
+                  "error": None,
+              }
+              if not isinstance(resp, dict):
+                  out["error"] = f"unexpected response type: {type(resp)}"
+                  return out
+              if "error" in resp:
+                  err = resp["error"]
+                  out["error"] = (
+                      err.get("message") if isinstance(err, dict) else str(err)
+                  )[:500]
+                  return out
+              cands = resp.get("candidates") or []
+              if not cands:
+                  out["error"] = "no candidates in response"
+                  return out
+              cand = cands[0]
+              out["finish_reason"] = cand.get("finishReason")
+              for part in (cand.get("content") or {}).get("parts") or []:
+                  if "functionCall" in part:
+                      fc = part["functionCall"]
+                      out["has_function_call"] = True
+                      out["function_name"] = fc.get("name")
+                      out["function_args"] = fc.get("args")
+                  if "text" in part:
+                      out["text"] = (out["text"] or "") + part["text"]
+              if out["text"]:
+                  out["text"] = out["text"][:300]
+              out["usage"] = resp.get("usageMetadata")
+              return out
+
+          results = {"probe": "gemma-4 tool calling", "models": {}}
+          for base in ["gemma-4-26b", "gemma-4-31b"]:
+              entry = {"attempts": []}
+              for variant in [base, base + "-it"]:
+                  for with_tools in [True, False]:
+                      label = "with_tools" if with_tools else "control_no_tools"
+                      status, resp = call(variant, with_tools)
+                      parsed = parse(resp)
+                      # One retry on 503 (transient overload), then keep the result.
+                      if status == 503:
+                          time.sleep(10)
+                          status, resp = call(variant, with_tools)
+                          parsed = parse(resp)
+                      entry["attempts"].append(
+                          {
+                              "model": variant,
+                              "kind": label,
+                              "http_status": status,
+                              **parsed,
+                          }
+                      )
+                      print(
+                          f"[{variant} {label}] http={status} "
+                          f"functionCall={parsed['has_function_call']} "
+                          f"finish={parsed['finish_reason']} "
+                          f"error={parsed['error']}"
+                      )
+                      # Stop trying variants once the base name answers.
+                      if status == 200:
+                          break
+                  if any(a["http_status"] == 200 for a in entry["attempts"]):
+                      break
+              results["models"][base] = entry
+
+          with open("probe-results.json", "w") as f:
+              json.dump(results, f, indent=2, ensure_ascii=False)
+          print("=== SUMMARY ===")
+          for base, entry in results["models"].items():
+              tool_calls = [
+                  a for a in entry["attempts"] if a["kind"] == "with_tools"
+              ]
+              best = tool_calls[0] if tool_calls else {}
+              verdict = "YA" if best.get("has_function_call") else "TIDAK"
+              print(
+                  f"{base}: tool calling {verdict} "
+                  f"(http={best.get('http_status')}, "
+                  f"function={best.get('function_name')}, "
+                  f"args={best.get('function_args')}, "
+                  f"usage={best.get('usage')}, error={best.get('error')})"
+              )
+          print("results written to probe-results.json")
+          PY
+
+      - name: Upload probe results
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-gemma-results
+          path: probe-results.json
+          if-no-files-found: error
