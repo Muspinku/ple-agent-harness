@@ -35,6 +35,11 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.12 (litellm 1.90.0 requires <3.14; the runner default is 3.14+)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Install LiteLLM (same version as the kit proxy)
         run: pip install 'litellm==1.90.0'
 
