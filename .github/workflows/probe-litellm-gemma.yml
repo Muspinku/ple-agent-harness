@@ -1,0 +1,209 @@
+# Temporary probe (3 Dec 2026): why does Gemma 4 31B-it return a clean
+# functionCall via raw generateContent (session 9) but empty streams via
+# the harness path (session 10, run 46977050824, 0 tool calls in 6 logs)?
+# Prime suspect: the request shape — the harness calls the model through
+# the kit's LiteLLM proxy (model gemini/gemma-4-31b-it), which may
+# translate the tool declarations differently for Gemma.
+#
+# This probe makes ONE litellm.completion call with the harness's EXACT
+# first-turn shape (full SYSTEM prompt from prompts.py + a task user
+# message + the 5 tool schemas byte-identical to ple_agent.py TOOLS +
+# tool_choice auto), plus ONE control call without tools. Non-streaming,
+# so a clean tool_calls here would move suspicion to the streaming/proxy
+# layer; an empty response here would implicate LiteLLM's Gemma tool
+# translation. No harness, no eval/run.py, no kit check, no
+# submission.yaml change. No set_verbose (the repo is public — verbose
+# logging could print the API key into public run logs).
+#
+# Triggered manually only (workflow_dispatch). Kept for the record — do
+# not delete without the parent agent's say-so. GEMINI_API_KEY is used
+# only as an env var and is never printed; all outputs are scrubbed.
+name: probe-litellm-gemma
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe LiteLLM + Gemma tool calling
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+
+      - name: Install LiteLLM (same version as the kit proxy)
+        run: pip install 'litellm==1.90.0'
+
+      - name: Probe LiteLLM gemini/gemma-4-31b-it
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -o pipefail
+          python3 - <<'PY' 2>&1 | tee probe-verbose.log
+          import json, os
+          import litellm
+
+          API_KEY = os.environ.get("GEMINI_API_KEY") or ""
+          if not API_KEY:
+              raise SystemExit("GEMINI_API_KEY secret is empty or missing")
+
+          # Full SYSTEM prompt, byte-identical to build/prompts.py SYSTEM
+          # with workdir="/workspace" substituted (as the harness sends it).
+          SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act inside it, and bash starts in /workspace.
+
+          How to work:
+          1. Read the task and the files it points to before you start. Find the exact deliverable paths and formats the task names; those paths are what gets graded, so never guess them.
+          2. Make a short plan first: what each deliverable is, what calculations or documents it needs, which tools or MCP apps you will use, and how you will check it.
+          3. Compute with code, not by hand. Write a Python script, run it, and read its output. Check any library you need is installed before relying on it (for example ifcopenshell for IFC models, python-docx for Word, openpyxl for workbooks).
+          4. Write a first version of every deliverable as early as you can, then improve it. A rough deliverable that exists beats a perfect one that does not.
+          5. Verify by reopening: read each deliverable back, recompute its key numbers independently, and compare them with the sources. Fix anything that disagrees.
+          6. When the task has MCP app servers (documents, spreadsheets, email, CAD, tracking), list their tools first, then use them for the app-side work; many tasks are graded on app state as well as files.
+          7. Prefer deliverable formats graders extract directly: plain text (.txt, .md, .csv, .json, .yaml, .py, .html, .xml), Office (.docx, .xlsx, .pptx), or .pdf.
+          8. Never invent data. If a source file is missing or unreadable, say so in your summary and deliver what you can verify.
+          9. Watch the clock: the time left is shown after each tool result. Keep a safety margin and finish before it runs out.
+
+          When you are done, reply without calling a tool: a short summary of each deliverable, where it is saved, and the key results (numbers, decisions, and anything left unverified)."""
+
+          # Short task user message, same structure as the harness first
+          # turn (instruction that requires a tool call).
+          USER = (
+              "Task: compute 17 x 23. Use the bash tool to run the "
+              "calculation and report the exact result. Do not answer "
+              "from memory - you must call the bash tool."
+          )
+
+          # The 5 tool schemas, byte-identical to build/ple_agent.py TOOLS.
+          TOOLS = [
+              {"type": "function", "function": {"name": "bash", "description": "Run a bash command (120 s limit) and return its exit code and output.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+              {"type": "function", "function": {"name": "read_file", "description": "Read a text file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+              {"type": "function", "function": {"name": "write_file", "description": "Create or overwrite a file; parent folders are created.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+              {"type": "function", "function": {"name": "mcp_list_tools", "description": "List the tools of one of the task's MCP app servers.", "parameters": {"type": "object", "properties": {"server": {"type": "string"}}, "required": ["server"]}}},
+              {"type": "function", "function": {"name": "mcp_call_tool", "description": "Call one tool on one of the task's MCP app servers.", "parameters": {"type": "object", "properties": {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "string"}}, "required": ["server", "tool", "arguments"]}}},
+          ]
+
+          MESSAGES = [
+              {"role": "system", "content": SYSTEM},
+              {"role": "user", "content": USER},
+          ]
+
+          def scrub(obj):
+              if isinstance(obj, str):
+                  return obj.replace(API_KEY, "[KEY]")
+              if isinstance(obj, dict):
+                  return {k: scrub(v) for k, v in obj.items()}
+              if isinstance(obj, list):
+                  return [scrub(v) for v in obj]
+              return obj
+
+          def summarize(resp):
+              try:
+                  raw = resp.model_dump(mode="json")
+              except Exception as e:
+                  return {"dump_error": str(e)[:300], "repr": repr(resp)[:2000]}
+              choices = raw.get("choices") or []
+              ch = choices[0] if choices else {}
+              msg = ch.get("message") or {}
+              return {
+                  "raw": scrub(raw),
+                  "choices_count": len(choices),
+                  "finish_reason": ch.get("finish_reason"),
+                  "role": msg.get("role"),
+                  "content": msg.get("content"),
+                  "tool_calls": msg.get("tool_calls"),
+                  "has_tool_calls": bool(msg.get("tool_calls")),
+                  "model": raw.get("model"),
+                  "id": raw.get("id"),
+                  "usage": raw.get("usage"),
+              }
+
+          results = {
+              "probe": "litellm gemini/gemma-4-31b-it (harness-style call)",
+              "litellm_version": getattr(litellm, "__version__", "unknown"),
+              "model": "gemini/gemma-4-31b-it",
+              "notes": (
+                  "Call 1 mirrors the harness first turn: full SYSTEM prompt + "
+                  "task user message + the 5 exact tool schemas + tool_choice "
+                  "auto. Call 2 is the same without tools. Non-streaming "
+                  "(litellm.completion default); the harness streams, so a "
+                  "clean tool_calls here moves suspicion to the streaming/proxy "
+                  "layer. reasoning_effort/max_tokens NOT sent here (harness "
+                  "sends reasoning_effort=high, max_completion_tokens=32000) - "
+                  "a follow-up probe can add them."
+              ),
+              "calls": {},
+          }
+
+          # Call 1: with tools (the diagnostic call).
+          try:
+              resp = litellm.completion(
+                  model="gemini/gemma-4-31b-it",
+                  messages=MESSAGES,
+                  tools=TOOLS,
+                  tool_choice="auto",
+              )
+              results["calls"]["with_tools"] = summarize(resp)
+              print("WITH_TOOLS finish=",
+                    results["calls"]["with_tools"]["finish_reason"],
+                    "tool_calls=", results["calls"]["with_tools"]["tool_calls"])
+          except Exception as e:
+              results["calls"]["with_tools"] = {
+                  "error_type": type(e).__name__,
+                  "error": scrub(str(e))[:1000],
+              }
+              print("WITH_TOOLS ERROR", type(e).__name__, scrub(str(e))[:500])
+
+          # Call 2: control, same messages, no tools.
+          try:
+              resp = litellm.completion(
+                  model="gemini/gemma-4-31b-it",
+                  messages=MESSAGES,
+              )
+              results["calls"]["control_no_tools"] = summarize(resp)
+              print("CONTROL finish=",
+                    results["calls"]["control_no_tools"]["finish_reason"],
+                    "content=",
+                    (results["calls"]["control_no_tools"]["content"] or "")[:200])
+          except Exception as e:
+              results["calls"]["control_no_tools"] = {
+                  "error_type": type(e).__name__,
+                  "error": scrub(str(e))[:1000],
+              }
+              print("CONTROL ERROR", type(e).__name__, scrub(str(e))[:500])
+
+          with open("probe-results.json", "w") as f:
+              json.dump(results, f, indent=2, ensure_ascii=False)
+          print("results written to probe-results.json")
+          PY
+
+      - name: Scrub any key from logs (belt and braces)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+          key = os.environ.get("GEMINI_API_KEY") or ""
+          for path in ("probe-verbose.log", "probe-results.json"):
+              try:
+                  with open(path) as f:
+                      text = f.read()
+              except FileNotFoundError:
+                  continue
+              if key and key in text:
+                  with open(path, "w") as f:
+                      f.write(text.replace(key, "[KEY]"))
+          print("scrub done")
+          PY
+
+      - name: Upload probe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-litellm-results
+          path: |
+            probe-results.json
+            probe-verbose.log
+          if-no-files-found: error
