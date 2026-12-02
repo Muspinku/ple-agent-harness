@@ -11,7 +11,7 @@
 #     says so plainly.
 #   dev-eval — runs only when the GEMINI_API_KEY and HF_TOKEN repo secrets
 #     exist. Runs `kit check` for real on a TEMPORARY local-run copy of the
-#     entry (model_api swapped to gemini/gemini-3.1-pro-preview, never committed,
+#     entry (model_api swapped to gemini/gemini-3.5-flash-lite, never committed,
 #     never pushed), then eval/run.py on 2 `checks` dev tasks
 #     (wind-diaphragm-shear, roof-deck-design — no judge needed).
 #     Results are uploaded as workflow artifacts; nothing is committed
@@ -209,7 +209,7 @@ jobs:
 
       # Local runs only: the submitted entry keeps
       # model_api: google-cloud/claude-opus-5-5. This temp copy (never
-      # pushed, never committed) swaps it to gemini/gemini-3.1-pro-preview so
+      # pushed, never committed) swaps it to gemini/gemini-3.5-flash-lite so
       # `kit check` and eval/run.py can use the free AI Studio key.
       - name: Prepare local-run entry copy (gemini, temp only)
         if: steps.secrets.outputs.has_secrets == 'true'
@@ -217,7 +217,7 @@ jobs:
           cp -r "$GITHUB_WORKSPACE" "$ENTRY_GEMINI"
           # The copy must start clean; the sed below is the only intended change.
           test "$(git -C "$ENTRY_GEMINI" status --porcelain | wc -l)" -eq 0
-          sed -i 's|^model_api: google-cloud/claude-opus-5-5$|model_api: gemini/gemini-3.1-pro-preview|' "$ENTRY_GEMINI/submission.yaml"
+          sed -i 's|^model_api: google-cloud/claude-opus-5-5$|model_api: gemini/gemini-3.5-flash-lite|' "$ENTRY_GEMINI/submission.yaml"
           grep '^model_api:' "$ENTRY_GEMINI/submission.yaml"
           test "$(git -C "$ENTRY_GEMINI" status --porcelain | wc -l)" -eq 1
 
