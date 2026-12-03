@@ -9,18 +9,31 @@
 # these request fields: stream=True, stream_options={include_usage: True},
 # reasoning_effort="high", max_completion_tokens=32000.
 #
-# This probe isolates streaming: TWO variants of the same harness-style call
-# via litellm.completion(stream=True):
+# CORRECTION from run 47000901412 (3 Dec ~07:10 WIB): that run crashed in the
+# reconstruction with TypeError (len(None) in _merge_delta) because in-process
+# litellm model_dump() includes "tool_calls": null in deltas. That is an
+# ARTIFACT of raw model_dump, NOT the wire format: the kit proxy serializes
+# streaming chunks with model_dump_json(exclude_none=True, exclude_unset=True)
+# (litellm 1.90.0 proxy_server.py _serialize_streaming_chunk; the fast path
+# also falls back for tool_calls/reasoning/usage chunks), so the SSE the
+# harness receives has NO null fields. This fixed probe therefore serializes
+# every chunk proxy-style (exclude_none + exclude_unset) before reconstructing,
+# writes chunks incrementally to JSONL so a mid-stream crash loses nothing,
+# and wraps the harness-exact reconstruction so a crash is recorded as a
+# result instead of killing the script.
+#
+# TWO variants of the same harness-style call via litellm.completion(stream=True):
 #   A: stream + stream_options include_usage (no reasoning_effort/max_tokens)
 #   B: A + reasoning_effort="high" + max_completion_tokens=32000 (exact harness)
-# Every raw SSE chunk is dumped. Each variant is then reconstructed TWICE:
+# Every raw SSE chunk (proxy-style) is dumped. Each variant is reconstructed TWICE:
 #   R1 harness-exact: byte-faithful copy of ple_model.py's loop (usage chunks
 #       are SKIPPED with `continue`; empty-choices chunks skipped; _merge_delta)
-#   R2 naive: merge every delta regardless of usage
-# If R1 is empty but R2 has tool_calls, the bug is pinpointed: the usage-skip
-# in ple_model.py drops the chunk that carries the tool call. If both are
-# empty while chunks show tool_calls deltas, the merge itself is the bug.
-# If the raw chunks never carry tool_calls, streaming translation is the bug.
+#   R2 fixed merge: same loop but _merge_delta ignores None tool_calls
+# If R1 is empty but R2 has tool_calls, the bug is pinpointed (usage-skip drops
+# the chunk carrying the tool call, or a None delta poisons the merge).
+# If the stream dies mid-thinking with 503 before any tool call, that is itself
+# the finding: the tool call comes after the thinking blocks, so a dropped
+# stream leaves only reasoning deltas -> "empty stream".
 #
 # Triggered manually only (workflow_dispatch). Kept for the record.
 # GEMINI_API_KEY is used only as an env var and is never printed; all
@@ -108,6 +121,21 @@ jobs:
                   return [scrub(v) for v in obj]
               return obj
 
+          def proxy_serialize(chunk):
+              """Serialize one streamed chunk the way the kit proxy does:
+              model_dump_json(exclude_none=True, exclude_unset=True)
+              (litellm 1.90.0 proxy_server.py _serialize_streaming_chunk).
+              The harness never sees null fields on the wire."""
+              try:
+                  return json.loads(chunk.model_dump_json(
+                      exclude_none=True, exclude_unset=True))
+              except Exception:
+                  try:
+                      return scrub(chunk.model_dump(mode="json"))
+                  except Exception as e:
+                      return {"dump_error": str(e)[:300],
+                              "repr": repr(chunk)[:1000]}
+
           # ---- Exact copy of build/ple_model.py _merge_delta ----
           def merge_delta(message, delta):
               for key, value in delta.items():
@@ -137,6 +165,53 @@ jobs:
                   else:
                       message[key] = value
 
+          def merge_delta_fixed(message, delta):
+              """Same as merge_delta, but never lets a None value overwrite
+              an existing key (the candidate fix for ple_model.py)."""
+              for key, value in delta.items():
+                  if value is None:
+                      continue
+                  if key == "content" and isinstance(value, str):
+                      message["content"] = (message.get("content") or "") + value
+                  elif key == "tool_calls" and isinstance(value, list):
+                      calls = message.setdefault("tool_calls", [])
+                      for frag in value:
+                          idx = frag.get("index", 0)
+                          while len(calls) <= idx:
+                              calls.append({
+                                  "id": "", "type": "function",
+                                  "function": {"name": "", "arguments": ""},
+                              })
+                          slot = calls[idx]
+                          if frag.get("id"):
+                              slot["id"] = frag["id"]
+                          if frag.get("type"):
+                              slot["type"] = frag["type"]
+                          fn = frag.get("function") or {}
+                          if fn.get("name"):
+                              slot["function"]["name"] = fn["name"]
+                          if fn.get("arguments"):
+                              slot["function"]["arguments"] += fn["arguments"]
+                  elif key == "role":
+                      message["role"] = value
+                  else:
+                      message[key] = value
+
+          def _finalize(message, usage, finish_reason):
+              calls = [
+                  c for c in message.get("tool_calls") or []
+                  if (c.get("function") or {}).get("name")
+              ]
+              if calls:
+                  message["tool_calls"] = calls
+              else:
+                  message.pop("tool_calls", None)
+              if not message.get("content"):
+                  message.pop("content", None)
+              empty = not message.get("content") and not message.get("tool_calls")
+              return {"message": message, "usage": usage,
+                      "finish_reason": finish_reason, "empty_stream": empty}
+
           def reconstruct_harness_exact(chunks):
               """Byte-faithful copy of ple_model.py chat()'s stream loop."""
               message = {"role": "assistant", "content": ""}
@@ -153,48 +228,32 @@ jobs:
                   if choice.get("finish_reason"):
                       finish_reason = choice["finish_reason"]
                   merge_delta(message, choice.get("delta") or {})
-              calls = [
-                  c for c in message.get("tool_calls") or []
-                  if (c.get("function") or {}).get("name")
-              ]
-              if calls:
-                  message["tool_calls"] = calls
-              else:
-                  message.pop("tool_calls", None)
-              if not message.get("content"):
-                  message.pop("content", None)
-              empty = not message.get("content") and not message.get("tool_calls")
-              return {"message": message, "usage": usage,
-                      "finish_reason": finish_reason, "empty_stream": empty}
+              return _finalize(message, usage, finish_reason)
 
-          def reconstruct_naive(chunks):
-              """Merge every delta, ignoring the usage-skip."""
+          def reconstruct_fixed(chunks):
+              """Same loop, but with the None-guarded merge."""
               message = {"role": "assistant", "content": ""}
+              usage = None
               finish_reason = None
               for chunk in chunks:
+                  if "usage" in chunk and chunk["usage"]:
+                      usage = chunk["usage"]
+                      continue
                   choices = chunk.get("choices") or []
                   if not choices:
                       continue
                   choice = choices[0]
                   if choice.get("finish_reason"):
                       finish_reason = choice["finish_reason"]
-                  merge_delta(message, choice.get("delta") or {})
-              calls = [
-                  c for c in message.get("tool_calls") or []
-                  if (c.get("function") or {}).get("name")
-              ]
-              if calls:
-                  message["tool_calls"] = calls
-              else:
-                  message.pop("tool_calls", None)
-              if not message.get("content"):
-                  message.pop("content", None)
-              empty = not message.get("content") and not message.get("tool_calls")
-              return {"message": message, "finish_reason": finish_reason,
-                      "empty_stream": empty}
+                  merge_delta_fixed(message, choice.get("delta") or {})
+              return _finalize(message, usage, finish_reason)
 
           def run_stream_variant(label, extra_kwargs, max_attempts=3):
-              """One streaming call; retry only on 503/overload errors."""
+              """One streaming call; retry only on 503/overload errors.
+              Chunks are written incrementally to JSONL so a mid-stream
+              crash loses nothing."""
+              jsonl = f"probe-stream-chunks-{label}.jsonl"
+              open(jsonl, "w").close()
               last_error = None
               for attempt in range(1, max_attempts + 1):
                   try:
@@ -208,30 +267,32 @@ jobs:
                           **extra_kwargs,
                       )
                       chunks = []
-                      for ch in resp:
-                          try:
-                              chunks.append(scrub(ch.model_dump(mode="json")))
-                          except Exception as e:
-                              chunks.append({"dump_error": str(e)[:300],
-                                             "repr": repr(ch)[:1000]})
+                      with open(jsonl, "a") as f:
+                          for ch in resp:
+                              c = scrub(proxy_serialize(ch))
+                              chunks.append(c)
+                              f.write(json.dumps(c, ensure_ascii=False) + "\n")
+                              f.flush()
                       return {"label": label, "attempt": attempt,
-                              "chunks": chunks,
-                              "chunk_count": len(chunks)}
+                              "completed": True, "chunks": chunks,
+                              "chunk_count": len(chunks),
+                              "chunks_jsonl": jsonl}
                   except Exception as e:
                       last_error = {"error_type": type(e).__name__,
                                     "error": scrub(str(e))[:1000]}
                       print(label, "attempt", attempt, "ERROR",
-                            type(e).__name__, scrub(str(e))[:300])
+                            type(e).__name__, scrub(str(e))[:300], flush=True)
                       if "503" in str(e) or "high demand" in str(e) \
-                              or "ServiceUnavailable" in type(e).__name__:
+                              or "ServiceUnavailable" in type(e).__name__ \
+                              or "MidStreamFallback" in type(e).__name__:
                           time.sleep(20)
                           continue
                       break
               return {"label": label, "attempts_failed": max_attempts,
-                      "error": last_error, "chunks": [], "chunk_count": 0}
+                      "completed": False, "error": last_error,
+                      "chunks": [], "chunk_count": 0, "chunks_jsonl": jsonl}
 
           def chunk_summary(chunks):
-              """One line per chunk: usage? choices? delta keys? tool_calls?"""
               out = []
               for i, ch in enumerate(chunks):
                   choices = ch.get("choices") or []
@@ -245,6 +306,8 @@ jobs:
                                         if choices else None),
                       "delta_keys": sorted(delta.keys()),
                       "delta_has_tool_calls": bool(tc),
+                      "tool_calls_is_none": ("tool_calls" in delta
+                                             and delta.get("tool_calls") is None),
                       "tool_call_fragments": [
                           {"index": f.get("index"),
                            "id": (f.get("id") or "")[:40],
@@ -254,20 +317,26 @@ jobs:
                       "delta_content_len": len(delta.get("content") or ""),
                       "delta_has_reasoning": bool(
                           delta.get("reasoning_content")),
+                      "delta_has_thinking_blocks": bool(
+                          delta.get("thinking_blocks")),
                   })
               return out
 
           results = {
-              "probe": "litellm streaming gemini/gemma-4-31b-it (harness-style)",
+              "probe": "litellm streaming gemini/gemma-4-31b-it (harness-style, proxy-serialized chunks)",
               "litellm_version": getattr(litellm, "__version__", "unknown"),
               "model": "gemini/gemma-4-31b-it",
               "notes": (
                   "Variant A: stream + include_usage only. Variant B: A + "
                   "reasoning_effort=high + max_completion_tokens=32000 (exact "
-                  "harness request fields from ple_model.py). Each variant is "
-                  "reconstructed twice: R1 harness-exact (usage chunks skipped) "
-                  "and R2 naive (all deltas merged). If R1 is empty but R2 has "
-                  "tool_calls, the usage-skip in ple_model.py is the bug."
+                  "harness request fields from ple_model.py). Chunks are "
+                  "serialized proxy-style (exclude_none + exclude_unset), "
+                  "because that is what the harness receives on the wire. "
+                  "R1 = harness-exact reconstruction (usage chunks skipped); "
+                  "R2 = same loop with None-guarded merge. Run 47000901412 "
+                  "crashed in R1 on raw model_dump nulls — an artifact, not "
+                  "the wire format — and lost its chunks; this version writes "
+                  "chunks incrementally and records an R1 crash as a result."
               ),
               "variants": {},
           }
@@ -280,21 +349,30 @@ jobs:
               v = run_stream_variant(label, extra)
               if v["chunks"]:
                   v["chunk_summary"] = chunk_summary(v["chunks"])
-                  v["R1_harness_exact"] = reconstruct_harness_exact(v["chunks"])
-                  v["R2_naive"] = reconstruct_naive(v["chunks"])
-                  # Chunks carrying BOTH usage and a tool_calls delta?
+                  try:
+                      v["R1_harness_exact"] = reconstruct_harness_exact(v["chunks"])
+                  except Exception as e:
+                      v["R1_harness_exact"] = {
+                          "crashed": True, "error_type": type(e).__name__,
+                          "error": str(e)[:500]}
+                  try:
+                      v["R2_fixed_merge"] = reconstruct_fixed(v["chunks"])
+                  except Exception as e:
+                      v["R2_fixed_merge"] = {
+                          "crashed": True, "error_type": type(e).__name__,
+                          "error": str(e)[:500]}
                   v["usage_chunks_with_tool_calls"] = [
                       s for s in v["chunk_summary"]
                       if s["has_usage"] and s["delta_has_tool_calls"]]
+                  v["chunks_with_tool_calls_none"] = [
+                      s["i"] for s in v["chunk_summary"]
+                      if s["tool_calls_is_none"]]
                   print(label, "chunks=", v["chunk_count"],
-                        "R1_empty=", v["R1_harness_exact"]["empty_stream"],
-                        "R2_empty=", v["R2_naive"]["empty_stream"],
-                        "R1_tool_calls=",
-                        v["R1_harness_exact"]["message"].get("tool_calls"),
-                        "R2_tool_calls=",
-                        v["R2_naive"]["message"].get("tool_calls"))
+                        "R1=", v["R1_harness_exact"],
+                        "R2=", v["R2_fixed_merge"], flush=True)
               else:
-                  print(label, "NO CHUNKS, error=", v.get("error"))
+                  print(label, "NO CHUNKS, error=", v.get("error"), flush=True)
+              # Keep the full chunk list out of the printed log noise but in JSON.
               results["variants"][label] = v
 
           with open("probe-stream-results.json", "w") as f:
@@ -309,7 +387,9 @@ jobs:
           python3 - <<'PY'
           import os
           key = os.environ.get("GEMINI_API_KEY") or ""
-          for path in ("probe-stream-verbose.log", "probe-stream-results.json"):
+          for path in ("probe-stream-verbose.log", "probe-stream-results.json",
+                       "probe-stream-chunks-A_stream_only.jsonl",
+                       "probe-stream-chunks-B_harness_params.jsonl"):
               try:
                   with open(path) as f:
                       text = f.read()
@@ -329,4 +409,6 @@ jobs:
           path: |
             probe-stream-results.json
             probe-stream-verbose.log
-          if-no-files-found: error
+            probe-stream-chunks-A_stream_only.jsonl
+            probe-stream-chunks-B_harness_params.jsonl
+          if-no-files-found: warn
