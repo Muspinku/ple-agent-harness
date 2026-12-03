@@ -1,0 +1,332 @@
+# Temporary probe (3 Dec 2026): is the STREAMING layer why Gemma 4 31B-it
+# returns empty streams via the harness path?
+#
+# Context: raw generateContent (session 9) -> clean functionCall. Non-streaming
+# litellm.completion (session 11, run 46998636657) -> clean tool_calls (bash)
+# with thought_signature + thinking blocks alongside. But dev-eval (session 10,
+# run 46977050824) via the harness -> 0 tool calls in 6 logs, "empty stream".
+# The harness (build/ple_model.py chat()) differs from probe 2 in exactly
+# these request fields: stream=True, stream_options={include_usage: True},
+# reasoning_effort="high", max_completion_tokens=32000.
+#
+# This probe isolates streaming: TWO variants of the same harness-style call
+# via litellm.completion(stream=True):
+#   A: stream + stream_options include_usage (no reasoning_effort/max_tokens)
+#   B: A + reasoning_effort="high" + max_completion_tokens=32000 (exact harness)
+# Every raw SSE chunk is dumped. Each variant is then reconstructed TWICE:
+#   R1 harness-exact: byte-faithful copy of ple_model.py's loop (usage chunks
+#       are SKIPPED with `continue`; empty-choices chunks skipped; _merge_delta)
+#   R2 naive: merge every delta regardless of usage
+# If R1 is empty but R2 has tool_calls, the bug is pinpointed: the usage-skip
+# in ple_model.py drops the chunk that carries the tool call. If both are
+# empty while chunks show tool_calls deltas, the merge itself is the bug.
+# If the raw chunks never carry tool_calls, streaming translation is the bug.
+#
+# Triggered manually only (workflow_dispatch). Kept for the record.
+# GEMINI_API_KEY is used only as an env var and is never printed; all
+# outputs are scrubbed. No set_verbose (repo is public).
+name: probe-stream-gemma
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe LiteLLM streaming + Gemma tool calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (litellm 1.90.0 requires <3.14)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LiteLLM (same version as the kit proxy)
+        run: pip install 'litellm==1.90.0'
+
+      - name: Probe streaming
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -o pipefail
+          python3 - <<'PY' 2>&1 | tee probe-stream-verbose.log
+          import json, os, time
+          import litellm
+
+          API_KEY = os.environ.get("GEMINI_API_KEY") or ""
+          if not API_KEY:
+              raise SystemExit("GEMINI_API_KEY secret is empty or missing")
+
+          # Full SYSTEM prompt, byte-identical to build/prompts.py SYSTEM
+          # with workdir="/workspace" substituted (as the harness sends it).
+          SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act inside it, and bash starts in /workspace.
+
+          How to work:
+          1. Read the task and the files it points to before you start. Find the exact deliverable paths and formats the task names; those paths are what gets graded, so never guess them.
+          2. Make a short plan first: what each deliverable is, what calculations or documents it needs, which tools or MCP apps you will use, and how you will check it.
+          3. Compute with code, not by hand. Write a Python script, run it, and read its output. Check any library you need is installed before relying on it (for example ifcopenshell for IFC models, python-docx for Word, openpyxl for workbooks).
+          4. Write a first version of every deliverable as early as you can, then improve it. A rough deliverable that exists beats a perfect one that does not.
+          5. Verify by reopening: read each deliverable back, recompute its key numbers independently, and compare them with the sources. Fix anything that disagrees.
+          6. When the task has MCP app servers (documents, spreadsheets, email, CAD, tracking), list their tools first, then use them for the app-side work; many tasks are graded on app state as well as files.
+          7. Prefer deliverable formats graders extract directly: plain text (.txt, .md, .csv, .json, .yaml, .py, .html, .xml), Office (.docx, .xlsx, .pptx), or .pdf.
+          8. Never invent data. If a source file is missing or unreadable, say so in your summary and deliver what you can verify.
+          9. Watch the clock: the time left is shown after each tool result. Keep a safety margin and finish before it runs out.
+
+          When you are done, reply without calling a tool: a short summary of each deliverable, where it is saved, and the key results (numbers, decisions, and anything left unverified)."""
+
+          USER = (
+              "Task: compute 17 x 23. Use the bash tool to run the "
+              "calculation and report the exact result. Do not answer "
+              "from memory - you must call the bash tool."
+          )
+
+          TOOLS = [
+              {"type": "function", "function": {"name": "bash", "description": "Run a bash command (120 s limit) and return its exit code and output.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+              {"type": "function", "function": {"name": "read_file", "description": "Read a text file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+              {"type": "function", "function": {"name": "write_file", "description": "Create or overwrite a file; parent folders are created.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+              {"type": "function", "function": {"name": "mcp_list_tools", "description": "List the tools of one of the task's MCP app servers.", "parameters": {"type": "object", "properties": {"server": {"type": "string"}}, "required": ["server"]}}},
+              {"type": "function", "function": {"name": "mcp_call_tool", "description": "Call one tool on one of the task's MCP app servers.", "parameters": {"type": "object", "properties": {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "string"}}, "required": ["server", "tool", "arguments"]}}},
+          ]
+
+          MESSAGES = [
+              {"role": "system", "content": SYSTEM},
+              {"role": "user", "content": USER},
+          ]
+
+          def scrub(obj):
+              if isinstance(obj, str):
+                  return obj.replace(API_KEY, "[KEY]")
+              if isinstance(obj, dict):
+                  return {k: scrub(v) for k, v in obj.items()}
+              if isinstance(obj, list):
+                  return [scrub(v) for v in obj]
+              return obj
+
+          # ---- Exact copy of build/ple_model.py _merge_delta ----
+          def merge_delta(message, delta):
+              for key, value in delta.items():
+                  if key == "content" and isinstance(value, str):
+                      message["content"] = (message.get("content") or "") + value
+                  elif key == "tool_calls" and isinstance(value, list):
+                      calls = message.setdefault("tool_calls", [])
+                      for frag in value:
+                          idx = frag.get("index", 0)
+                          while len(calls) <= idx:
+                              calls.append({
+                                  "id": "", "type": "function",
+                                  "function": {"name": "", "arguments": ""},
+                              })
+                          slot = calls[idx]
+                          if frag.get("id"):
+                              slot["id"] = frag["id"]
+                          if frag.get("type"):
+                              slot["type"] = frag["type"]
+                          fn = frag.get("function") or {}
+                          if fn.get("name"):
+                              slot["function"]["name"] = fn["name"]
+                          if fn.get("arguments"):
+                              slot["function"]["arguments"] += fn["arguments"]
+                  elif key == "role":
+                      message["role"] = value
+                  else:
+                      message[key] = value
+
+          def reconstruct_harness_exact(chunks):
+              """Byte-faithful copy of ple_model.py chat()'s stream loop."""
+              message = {"role": "assistant", "content": ""}
+              usage = None
+              finish_reason = None
+              for chunk in chunks:
+                  if "usage" in chunk and chunk["usage"]:
+                      usage = chunk["usage"]
+                      continue
+                  choices = chunk.get("choices") or []
+                  if not choices:
+                      continue
+                  choice = choices[0]
+                  if choice.get("finish_reason"):
+                      finish_reason = choice["finish_reason"]
+                  merge_delta(message, choice.get("delta") or {})
+              calls = [
+                  c for c in message.get("tool_calls") or []
+                  if (c.get("function") or {}).get("name")
+              ]
+              if calls:
+                  message["tool_calls"] = calls
+              else:
+                  message.pop("tool_calls", None)
+              if not message.get("content"):
+                  message.pop("content", None)
+              empty = not message.get("content") and not message.get("tool_calls")
+              return {"message": message, "usage": usage,
+                      "finish_reason": finish_reason, "empty_stream": empty}
+
+          def reconstruct_naive(chunks):
+              """Merge every delta, ignoring the usage-skip."""
+              message = {"role": "assistant", "content": ""}
+              finish_reason = None
+              for chunk in chunks:
+                  choices = chunk.get("choices") or []
+                  if not choices:
+                      continue
+                  choice = choices[0]
+                  if choice.get("finish_reason"):
+                      finish_reason = choice["finish_reason"]
+                  merge_delta(message, choice.get("delta") or {})
+              calls = [
+                  c for c in message.get("tool_calls") or []
+                  if (c.get("function") or {}).get("name")
+              ]
+              if calls:
+                  message["tool_calls"] = calls
+              else:
+                  message.pop("tool_calls", None)
+              if not message.get("content"):
+                  message.pop("content", None)
+              empty = not message.get("content") and not message.get("tool_calls")
+              return {"message": message, "finish_reason": finish_reason,
+                      "empty_stream": empty}
+
+          def run_stream_variant(label, extra_kwargs, max_attempts=3):
+              """One streaming call; retry only on 503/overload errors."""
+              last_error = None
+              for attempt in range(1, max_attempts + 1):
+                  try:
+                      resp = litellm.completion(
+                          model="gemini/gemma-4-31b-it",
+                          messages=MESSAGES,
+                          tools=TOOLS,
+                          tool_choice="auto",
+                          stream=True,
+                          stream_options={"include_usage": True},
+                          **extra_kwargs,
+                      )
+                      chunks = []
+                      for ch in resp:
+                          try:
+                              chunks.append(scrub(ch.model_dump(mode="json")))
+                          except Exception as e:
+                              chunks.append({"dump_error": str(e)[:300],
+                                             "repr": repr(ch)[:1000]})
+                      return {"label": label, "attempt": attempt,
+                              "chunks": chunks,
+                              "chunk_count": len(chunks)}
+                  except Exception as e:
+                      last_error = {"error_type": type(e).__name__,
+                                    "error": scrub(str(e))[:1000]}
+                      print(label, "attempt", attempt, "ERROR",
+                            type(e).__name__, scrub(str(e))[:300])
+                      if "503" in str(e) or "high demand" in str(e) \
+                              or "ServiceUnavailable" in type(e).__name__:
+                          time.sleep(20)
+                          continue
+                      break
+              return {"label": label, "attempts_failed": max_attempts,
+                      "error": last_error, "chunks": [], "chunk_count": 0}
+
+          def chunk_summary(chunks):
+              """One line per chunk: usage? choices? delta keys? tool_calls?"""
+              out = []
+              for i, ch in enumerate(chunks):
+                  choices = ch.get("choices") or []
+                  delta = (choices[0].get("delta") or {}) if choices else {}
+                  tc = delta.get("tool_calls")
+                  out.append({
+                      "i": i,
+                      "has_usage": bool(ch.get("usage")),
+                      "choices": len(choices),
+                      "finish_reason": (choices[0].get("finish_reason")
+                                        if choices else None),
+                      "delta_keys": sorted(delta.keys()),
+                      "delta_has_tool_calls": bool(tc),
+                      "tool_call_fragments": [
+                          {"index": f.get("index"),
+                           "id": (f.get("id") or "")[:40],
+                           "function_name": (f.get("function") or {}).get("name"),
+                           "arguments_len": len((f.get("function") or {}).get("arguments") or "")}
+                          for f in (tc or [])],
+                      "delta_content_len": len(delta.get("content") or ""),
+                      "delta_has_reasoning": bool(
+                          delta.get("reasoning_content")),
+                  })
+              return out
+
+          results = {
+              "probe": "litellm streaming gemini/gemma-4-31b-it (harness-style)",
+              "litellm_version": getattr(litellm, "__version__", "unknown"),
+              "model": "gemini/gemma-4-31b-it",
+              "notes": (
+                  "Variant A: stream + include_usage only. Variant B: A + "
+                  "reasoning_effort=high + max_completion_tokens=32000 (exact "
+                  "harness request fields from ple_model.py). Each variant is "
+                  "reconstructed twice: R1 harness-exact (usage chunks skipped) "
+                  "and R2 naive (all deltas merged). If R1 is empty but R2 has "
+                  "tool_calls, the usage-skip in ple_model.py is the bug."
+              ),
+              "variants": {},
+          }
+
+          for label, extra in [
+              ("A_stream_only", {}),
+              ("B_harness_params", {"reasoning_effort": "high",
+                                    "max_completion_tokens": 32000}),
+          ]:
+              v = run_stream_variant(label, extra)
+              if v["chunks"]:
+                  v["chunk_summary"] = chunk_summary(v["chunks"])
+                  v["R1_harness_exact"] = reconstruct_harness_exact(v["chunks"])
+                  v["R2_naive"] = reconstruct_naive(v["chunks"])
+                  # Chunks carrying BOTH usage and a tool_calls delta?
+                  v["usage_chunks_with_tool_calls"] = [
+                      s for s in v["chunk_summary"]
+                      if s["has_usage"] and s["delta_has_tool_calls"]]
+                  print(label, "chunks=", v["chunk_count"],
+                        "R1_empty=", v["R1_harness_exact"]["empty_stream"],
+                        "R2_empty=", v["R2_naive"]["empty_stream"],
+                        "R1_tool_calls=",
+                        v["R1_harness_exact"]["message"].get("tool_calls"),
+                        "R2_tool_calls=",
+                        v["R2_naive"]["message"].get("tool_calls"))
+              else:
+                  print(label, "NO CHUNKS, error=", v.get("error"))
+              results["variants"][label] = v
+
+          with open("probe-stream-results.json", "w") as f:
+              json.dump(results, f, indent=2, ensure_ascii=False)
+          print("results written to probe-stream-results.json")
+          PY
+
+      - name: Scrub any key from logs (belt and braces)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+          key = os.environ.get("GEMINI_API_KEY") or ""
+          for path in ("probe-stream-verbose.log", "probe-stream-results.json"):
+              try:
+                  with open(path) as f:
+                      text = f.read()
+              except FileNotFoundError:
+                  continue
+              if key and key in text:
+                  with open(path, "w") as f:
+                      f.write(text.replace(key, "[KEY]"))
+          print("scrub done")
+          PY
+
+      - name: Upload probe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-stream-results
+          path: |
+            probe-stream-results.json
+            probe-stream-verbose.log
+          if-no-files-found: error
